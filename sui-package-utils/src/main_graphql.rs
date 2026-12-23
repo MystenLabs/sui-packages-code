@@ -1,11 +1,13 @@
+use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
 use clap::Parser;
+use sui_package_utils::decompiler::DecompilerLimits;
 use sui_package_utils::graphql::PackageGraphQLFetcher;
 use sui_package_utils::package_id_io::PackagesDir;
-use sui_package_utils::package_saver::{save_package, SaveArgs};
+use sui_package_utils::package_saver::{save_package, SaveArgs, SkippedModule};
 
 #[derive(Parser)]
 struct Args {
@@ -19,6 +21,8 @@ struct Args {
     max_checkpoint_seen_file: Option<PathBuf>,
     #[arg(long, default_value = "false")]
     force: bool,
+    #[command(flatten)]
+    decompiler_limits: DecompilerLimits,
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let cli_args = Args::parse();
@@ -54,10 +58,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         force: cli_args.force,
         packages_dir: packages_dir.get_prefix(),
         move_decompiler_path: cli_args.move_decompiler_path,
+        decompiler_limits: cli_args.decompiler_limits,
     };
+    let mut skipped_modules = Vec::new();
     for pkg in res {
-        save_package(&save_args, &pkg)?;
+        skipped_modules.extend(save_package(&save_args, &pkg)?);
     }
+    report_skipped_modules(&skipped_modules);
 
     if let Some(max_checkpoint_seen_file) = cli_args.max_checkpoint_seen_file {
         let checkpoint_json = format!(
@@ -67,4 +74,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::write(max_checkpoint_seen_file, checkpoint_json)?;
     }
     Ok(())
+}
+
+fn report_skipped_modules(skipped_modules: &[SkippedModule]) {
+    if skipped_modules.is_empty() {
+        return;
+    }
+    // makes GitHub Actions show the message on the summary page of the run
+    let prefix = if env::var_os("GITHUB_ACTIONS").is_some() {
+        "::warning::"
+    } else {
+        ""
+    };
+    let names: Vec<String> = skipped_modules
+        .iter()
+        .map(|module| format!("{}::{}", module.package_id, module.module_name))
+        .collect();
+    println!(
+        "{}{} modules could not be decompiled: {}",
+        prefix,
+        names.len(),
+        names.join(", ")
+    );
 }
