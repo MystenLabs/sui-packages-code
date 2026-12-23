@@ -19,6 +19,9 @@ struct Args {
     initial_checkpoint: Option<u64>,
     #[arg(long)]
     max_checkpoint_seen_file: Option<PathBuf>,
+    /// Where to write a JSON list of the modules that could not be decompiled, and why.
+    #[arg(long)]
+    skipped_modules_file: Option<PathBuf>,
     #[arg(long, default_value = "false")]
     force: bool,
     #[command(flatten)]
@@ -65,6 +68,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         skipped_modules.extend(save_package(&save_args, &pkg)?);
     }
     report_skipped_modules(&skipped_modules);
+    if let Some(skipped_modules_file) = cli_args.skipped_modules_file {
+        fs::write(
+            skipped_modules_file,
+            serde_json::to_string_pretty(&skipped_modules)?,
+        )?;
+    }
 
     if let Some(max_checkpoint_seen_file) = cli_args.max_checkpoint_seen_file {
         let checkpoint_json = format!(

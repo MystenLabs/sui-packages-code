@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::bcs_json::BcsJsonSchema;
@@ -29,10 +30,20 @@ pub struct SaveArgs {
 }
 
 /// A module that was saved without its decompiled source.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct SkippedModule {
     pub package_id: String,
     pub module_name: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    OutOfMemory,
+    TimedOut,
+    /// The decompiler can't handle the module, higher limits would not help.
+    Crashed,
 }
 
 /// Saves everything selected in `args`, and returns the modules that could not be decompiled.
@@ -133,17 +144,23 @@ fn save_code_files(
                     &save_args.decompiler_limits,
                 ) {
                     Ok(decompiled) => decompiled,
-                    Err(DecompilerError::Io(e)) => {
-                        return Err(PackageSaverError::SaveError(
-                            format!("Error running move-decompiler: {}", e),
-                            pkg_with_metadata.package.id().to_canonical_string(true),
-                        ));
-                    }
                     Err(e) => {
+                        let reason = match &e {
+                            DecompilerError::OutOfMemory { .. } => SkipReason::OutOfMemory,
+                            DecompilerError::TimedOut(_) => SkipReason::TimedOut,
+                            DecompilerError::Failed { .. } => SkipReason::Crashed,
+                            DecompilerError::Io(_) => {
+                                return Err(PackageSaverError::SaveError(
+                                    format!("Error running move-decompiler: {}", e),
+                                    pkg.id().to_canonical_string(true),
+                                ));
+                            }
+                        };
                         println!("Skipping {}: {}", decompiled_path, e);
                         skipped_modules.push(SkippedModule {
                             package_id: pkg.id().to_canonical_string(true),
                             module_name: module_name.clone(),
+                            reason,
                         });
                         continue;
                     }

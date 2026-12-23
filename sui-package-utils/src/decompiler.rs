@@ -4,6 +4,7 @@
 //! ~50 KB module can need more than 13 GB, which is enough to take down a CI runner.
 
 use std::io::{self, Read};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -31,7 +32,9 @@ pub enum DecompilerError {
     Io(#[from] io::Error),
     #[error("timed out after {0}s")]
     TimedOut(u64),
-    /// Includes running into the memory limit, which makes the decompiler abort.
+    /// The decompiler ran into the memory limit, or was killed by the kernel.
+    #[error("out of memory, {status}: {stderr}")]
+    OutOfMemory { status: ExitStatus, stderr: String },
     #[error("{status}: {stderr}")]
     Failed { status: ExitStatus, stderr: String },
 }
@@ -84,10 +87,11 @@ fn run_with_limits(
     };
     let status = child.wait()?;
     if !status.success() {
-        let stderr = stderr_reader.join().unwrap_or_default();
-        return Err(DecompilerError::Failed {
-            status,
-            stderr: summarize_stderr(&stderr),
+        let stderr = summarize_stderr(&stderr_reader.join().unwrap_or_default());
+        return Err(if is_out_of_memory(&status, &stderr) {
+            DecompilerError::OutOfMemory { status, stderr }
+        } else {
+            DecompilerError::Failed { status, stderr }
         });
     }
     Ok(stdout?)
@@ -126,6 +130,12 @@ fn limit_memory(command: &mut Command, max_memory_mb: u64) {
 // macOS rejects RLIMIT_AS with EINVAL, which would make every spawn fail.
 #[cfg(not(target_os = "linux"))]
 fn limit_memory(_command: &mut Command, _max_memory_mb: u64) {}
+
+/// A failed allocation makes a Rust program print this message and abort. The kernel's
+/// out-of-memory killer sends SIGKILL.
+fn is_out_of_memory(status: &ExitStatus, stderr: &str) -> bool {
+    stderr.contains("memory allocation of ") || status.signal() == Some(libc::SIGKILL)
+}
 
 /// Joins stderr into one short line. The input modules are untrusted and the result is logged by
 /// GitHub Actions, which treats lines starting with `::` as commands.
@@ -209,6 +219,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, DecompilerError::Io(_)), "{err}");
+    }
+
+    #[test]
+    fn recognizes_running_out_of_memory() {
+        for script in [
+            "echo 'memory allocation of 9232 bytes failed' >&2; kill -ABRT $$",
+            "kill -KILL $$",
+        ] {
+            let err = run(script, 1024, 30).unwrap_err();
+            assert!(matches!(err, DecompilerError::OutOfMemory { .. }), "{err}");
+        }
+        let err = run("kill -ABRT $$", 1024, 30).unwrap_err();
+        assert!(matches!(err, DecompilerError::Failed { .. }), "{err}");
     }
 
     #[cfg(target_os = "linux")]
