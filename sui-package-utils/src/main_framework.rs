@@ -2,6 +2,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use clap::Parser;
+use sui_package_utils::decompiler::DecompilerLimits;
 use sui_package_utils::graphql::PackageGraphQLFetcher;
 use sui_package_utils::package_saver::{save_package, SaveArgs};
 
@@ -13,6 +14,8 @@ struct Args {
     packages_dir: PathBuf,
     #[arg(long, default_value = "true")]
     force: bool,
+    #[command(flatten)]
+    decompiler_limits: DecompilerLimits,
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let cli_args = Args::parse();
@@ -32,6 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         force: cli_args.force,
         packages_dir: cli_args.packages_dir.clone(),
         move_decompiler_path: cli_args.move_decompiler_path,
+        decompiler_limits: cli_args.decompiler_limits,
     };
     for pkg in framework_packages {
         let pkg_with_metadata = PackageGraphQLFetcher::fetch_single_package(&pkg)?;

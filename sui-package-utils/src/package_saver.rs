@@ -1,11 +1,13 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::bcs_json::BcsJsonSchema;
 use crate::call_graph::PackageCallGraph;
 use crate::common_types::MovePackageWithMetadata;
+use crate::decompiler::{decompile_module, DecompilerError, DecompilerLimits};
 use crate::metadata::PackageMetadata;
 use crate::package_id_io::PackagesDir;
 
@@ -24,17 +26,36 @@ pub struct SaveArgs {
     pub force: bool,
     pub packages_dir: PathBuf,
     pub move_decompiler_path: PathBuf,
+    pub decompiler_limits: DecompilerLimits,
 }
 
+/// A module that was saved without its decompiled source.
+#[derive(Debug, Serialize)]
+pub struct SkippedModule {
+    pub package_id: String,
+    pub module_name: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    OutOfMemory,
+    TimedOut,
+    /// The decompiler can't handle the module, higher limits would not help.
+    Crashed,
+}
+
+/// Saves everything selected in `args`, and returns the modules that could not be decompiled.
 pub fn save_package(
     args: &SaveArgs,
     pkg_with_metadata: &MovePackageWithMetadata,
-) -> Result<(), PackageSaverError> {
+) -> Result<Vec<SkippedModule>, PackageSaverError> {
     save_bcs(args, pkg_with_metadata)?;
-    save_code_files(args, pkg_with_metadata)?;
+    let skipped_modules = save_code_files(args, pkg_with_metadata)?;
     save_call_graph(args, pkg_with_metadata)?;
     save_metadata(args, pkg_with_metadata)?;
-    Ok(())
+    Ok(skipped_modules)
 }
 
 fn save_bcs(
@@ -67,12 +88,14 @@ fn save_bcs(
 }
 
 // saves bytecode and decompiled move code files
+// modules that the decompiler can't handle are skipped, and don't get a .move file
 fn save_code_files(
     save_args: &SaveArgs,
     pkg_with_metadata: &MovePackageWithMetadata,
-) -> Result<(), PackageSaverError> {
+) -> Result<Vec<SkippedModule>, PackageSaverError> {
+    let mut skipped_modules = Vec::new();
     if !save_args.bytecode {
-        return Ok(());
+        return Ok(skipped_modules);
     }
     let package_dir = create_package_dir(save_args, pkg_with_metadata)?;
 
@@ -95,7 +118,7 @@ fn save_code_files(
         })?;
     }
     if !save_args.bytecode && !save_args.move_code {
-        return Ok(());
+        return Ok(skipped_modules);
     }
     let pkg = &pkg_with_metadata.package;
     for (module_name, module_bytes) in pkg.serialized_module_map() {
@@ -115,18 +138,35 @@ fn save_code_files(
             let decompiled_path =
                 format!("{}/decompiled_modules/{}.move", package_dir, module_name);
             if save_args.force || !std::path::Path::new(&decompiled_path).exists() {
-                let output = std::process::Command::new(&save_args.move_decompiler_path)
-                    .arg("--bytecode")
-                    .arg(bytecode_path)
-                    .output()
-                    .map_err(|e| {
-                        PackageSaverError::SaveError(
-                            format!("Error running move-decompiler: {}", e),
-                            pkg_with_metadata.package.id().to_canonical_string(true),
-                        )
-                    })?;
+                let decompiled = match decompile_module(
+                    &save_args.move_decompiler_path,
+                    Path::new(&bytecode_path),
+                    &save_args.decompiler_limits,
+                ) {
+                    Ok(decompiled) => decompiled,
+                    Err(e) => {
+                        let reason = match &e {
+                            DecompilerError::OutOfMemory { .. } => SkipReason::OutOfMemory,
+                            DecompilerError::TimedOut(_) => SkipReason::TimedOut,
+                            DecompilerError::Failed { .. } => SkipReason::Crashed,
+                            DecompilerError::Io(_) => {
+                                return Err(PackageSaverError::SaveError(
+                                    format!("Error running move-decompiler: {}", e),
+                                    pkg.id().to_canonical_string(true),
+                                ));
+                            }
+                        };
+                        println!("Skipping {}: {}", decompiled_path, e);
+                        skipped_modules.push(SkippedModule {
+                            package_id: pkg.id().to_canonical_string(true),
+                            module_name: module_name.clone(),
+                            reason,
+                        });
+                        continue;
+                    }
+                };
                 println!("Saving {}", decompiled_path);
-                fs::write(decompiled_path, output.stdout).map_err(|e| {
+                fs::write(decompiled_path, decompiled).map_err(|e| {
                     PackageSaverError::SaveError(
                         format!("Error writing decompiled file: {}", e),
                         pkg_with_metadata.package.id().to_canonical_string(true),
@@ -135,7 +175,7 @@ fn save_code_files(
             }
         }
     }
-    Ok(())
+    Ok(skipped_modules)
 }
 fn save_call_graph(
     save_args: &SaveArgs,

@@ -1,0 +1,150 @@
+# Decompiles the modules that sui-packages-graphql-poller skipped because they need more memory or
+# time than it allows, and commits them to the calling repository.
+#
+# Called by package-graphql-poller in sui-packages. The bytecode of the modules must already be
+# committed there.
+name: decompile-large-modules
+
+on:
+  workflow_call:
+    inputs:
+      skipped_modules:
+        description: The JSON list written by sui-packages-graphql-poller --skipped-modules-file
+        required: true
+        type: string
+      branch:
+        description: Branch to read the bytecode from and to commit the decompiled modules to
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    # This runner is billed per minute, so don't start it for modules that crash the decompiler.
+    if: >-
+      contains(fromJSON(inputs.skipped_modules).*.reason, 'out_of_memory') ||
+      contains(fromJSON(inputs.skipped_modules).*.reason, 'timed_out')
+    runs-on: ubuntu-ghcloud # has 251 GiB of memory
+    timeout-minutes: 20
+    outputs:
+      has_results: ${{ steps.decompile.outputs.has_results }}
+    steps:
+      - name: Decompile modules
+        id: decompile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+          SKIPPED_MODULES: ${{ inputs.skipped_modules }}
+          MOVE_DECOMPILER_BIN: third-party/move-decompiler/move-decompiler-linux-x86_64
+          PARALLEL_MODULES: 2
+          MAX_MEMORY_BYTES_PER_MODULE: 107374182400 # 100 GiB
+          TIMEOUT_PER_MODULE: 15m
+        run: |
+          set -euo pipefail
+          mkdir -p work results
+
+          fetch() {
+            gh api -H "Accept: application/vnd.github.raw" \
+              "repos/${GITHUB_REPOSITORY}/contents/$1?ref=${BRANCH}" > "$2"
+          }
+
+          decompile() {
+            local package_dir="$1" module="$2"
+            local work="work/${package_dir//\//_}_${module}"
+            local result_dir="results/${package_dir}/decompiled_modules"
+            if ! fetch "${package_dir}/bytecode_modules/${module}.mv" "${work}.mv"; then
+              echo "::warning::No bytecode for ${package_dir} ${module} on ${BRANCH}"
+              return
+            fi
+            local start=$SECONDS
+            # A core limit of 1 turns off core dumps, 0 does not if they are piped to a program.
+            if prlimit --as="$MAX_MEMORY_BYTES_PER_MODULE" --core=1 \
+              timeout "$TIMEOUT_PER_MODULE" ./work/move-decompiler --bytecode "${work}.mv" \
+              > "${work}.move" 2> "${work}.err"; then
+              mkdir -p "$result_dir"
+              mv "${work}.move" "${result_dir}/${module}.move"
+              echo "Decompiled ${package_dir} ${module} in $((SECONDS - start))s"
+            else
+              echo "::warning::Could not decompile ${package_dir} ${module}, even on a large runner"
+              tr -cd '[:print:]' < "${work}.err" | head -c 300
+              echo
+            fi
+          }
+          export -f fetch decompile
+
+          fetch "$MOVE_DECOMPILER_BIN" work/move-decompiler
+          chmod +x work/move-decompiler
+
+          jq -r '.[] | select(.reason != "crashed")
+            | "packages/mainnet/\(.package_id[0:4])/\(.package_id[4:]) \(.module_name)"' \
+            <<< "$SKIPPED_MODULES" |
+            xargs -P "$PARALLEL_MODULES" -L 1 bash -euo pipefail -c 'decompile "$@"' _
+
+          if [[ -n "$(find results -name '*.move')" ]]; then
+            echo "has_results=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload decompiled modules
+        if: steps.decompile.outputs.has_results == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # pin@v6.0.0
+        with:
+          name: decompiled-large-modules
+          path: results
+          overwrite: true
+
+  commit:
+    needs: decompile
+    if: needs.decompile.outputs.has_results == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Don't add this to the concurrency group of the poller. Only one job can wait in a group, so a
+    # new run of the poller would cancel this one.
+    steps:
+      - name: Checkout ${{ github.repository }}
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # pin@v5
+        with:
+          ref: ${{ inputs.branch }}
+          path: repo
+          sparse-checkout: .github
+
+      - name: Download decompiled modules
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # pin@v6.0.0
+        with:
+          name: decompiled-large-modules
+          path: results
+
+      - name: Commit and push
+        working-directory: repo
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          git config --local user.name "GitHub Actions"
+          git config --local user.email "actions@github.com"
+          (cd ../results && find . -type d -name decompiled_modules | sed 's|^\./||') |
+            git sparse-checkout add --stdin
+
+          # The poller pushes to the same branch, so start over from its latest commit if needed.
+          for attempt in 1 2 3 4 5; do
+            git fetch --quiet --depth=1 origin "$BRANCH"
+            git reset --quiet --hard FETCH_HEAD
+            cp -r ../results/. .
+            git add packages/mainnet
+            if git diff --cached --quiet; then
+              echo "The decompiled modules are already committed"
+              exit 0
+            fi
+            git commit --quiet -m "decompile-large-modules: add decompiled modules"
+            if git push origin "HEAD:refs/heads/${BRANCH}"; then
+              git show --stat --format='%h %s'
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed, trying again"
+            sleep $((attempt * 5))
+          done
+          echo "::error::Could not push the decompiled modules"
+          exit 1

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use sui_package_utils::common_types::MovePackageWithMetadata;
 use sui_package_utils::csv::PackageBcsWithCreationInfo;
+use sui_package_utils::decompiler::DecompilerLimits;
 use sui_package_utils::package_saver::{save_package, SaveArgs};
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -24,6 +25,8 @@ struct Args {
     move_decompiler_path: PathBuf,
     #[arg(long, default_value = "false")]
     force: bool,
+    #[command(flatten)]
+    decompiler_limits: DecompilerLimits,
 }
 
 impl Into<SaveArgs> for &Args {
@@ -37,6 +40,7 @@ impl Into<SaveArgs> for &Args {
             force: self.force,
             packages_dir: self.packages_dir.clone(),
             move_decompiler_path: self.move_decompiler_path.clone(),
+            decompiler_limits: self.decompiler_limits.clone(),
         }
     }
 }
